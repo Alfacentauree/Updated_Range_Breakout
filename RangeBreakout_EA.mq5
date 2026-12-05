@@ -18,11 +18,12 @@
 //+------------------------------------------------------------------+
 //| ENUM DEFINITIONS                                                 |
 //+------------------------------------------------------------------+
-enum ENUM_RISK_MODE
+enum ENUM_LOT_SIZE_MODE
 {
-   RISK_FIXED_AMOUNT    = 0, // Fixed Monetary Risk ($/€ per trade)
-   RISK_PERCENT_BALANCE = 1, // Percentage of Account Balance (%)
-   RISK_PERCENT_EQUITY  = 2  // Percentage of Account Equity (%)
+   LOT_SIZE_FIXED             = 0, // Fixed Lot Size
+   LOT_SIZE_PERCENT_BALANCE   = 1, // Percentage of Account Balance (% Risk)
+   LOT_SIZE_PERCENT_EQUITY    = 2, // Percentage of Account Equity (% Risk)
+   LOT_SIZE_FIXED_RISK_AMOUNT = 3  // Fixed Monetary Risk ($/€ Risk per Trade)
 };
 
 //+------------------------------------------------------------------+
@@ -39,14 +40,18 @@ input int    InpCloseAllHour      = 20;       // Close All Hour (0 - 23)
 input int    InpCloseAllMin       = 0;        // Close All Minute (0 - 59)
 input int    InpEntryToleranceMin = 30;       // Max Mins Past Range End for Entry (0 = unlimited)
 
-//--- 2. Risk & Money Management Settings
-input group "=== 2. Risk & Money Management ==="
-input ENUM_RISK_MODE InpRiskMode  = RISK_FIXED_AMOUNT; // Risk Mode (Fixed Money or % Risk)
+//--- 2. Position Sizing & Exit Settings
+input group "=== 2. Position Sizing & Exits ==="
+input ENUM_LOT_SIZE_MODE InpLotSizeMode = LOT_SIZE_FIXED; // Position Sizing Mode
+input double InpFixedLot          = 0.10;     // Fixed Lot Size (if Fixed Lot)
+input double InpMaxRangePercent   = 0.0;      // Max Range % Allowed in Fixed Lot Mode (0 = disabled)
+input double InpRiskPercent       = 1.0;      // Risk Percentage (% of Balance / Equity)
 input double InpRiskAmount        = 50.0;     // Fixed Monetary Risk ($/€ per trade)
-input double InpRiskPercent       = 1.0;      // Risk Percentage per trade (e.g. 1.0 = 1%)
+input bool   InpSkipIfExceedsRisk = true;     // Skip Trade if Min Lot Exceeds Risk Target
 input double InpSLRangeFactor     = 1.0;      // SL Range Factor (SL Dist = Factor * Range)
 input double InpTPRangeFactor     = 1.5;      // TP Range Factor (TP Dist = Factor * Range)
 input bool   InpWithoutTP         = false;    // Trade Without Take-Profit (Run Open)
+input double InpBreakoutBufferPts = 0.0;      // Breakout Buffer in Points (0 = exact range levels)
 input double InpMaxSpreadPoints   = 50.0;     // Max Spread Allowed in Points (0 = disabled)
 
 //--- 3. Visuals & Chart Display
@@ -72,17 +77,24 @@ CTrade         trade;
 CPositionInfo  positionInfo;
 COrderInfo     orderInfo;
 
-// Daily Tracking State
-int      g_last_day_id            = -1;
+// Daily / Session Tracking State
+datetime g_session_start          = 0;
 bool     g_range_calculated       = false;
 bool     g_orders_placed_today    = false;
+bool     g_buy_order_placed       = false;
+bool     g_sell_order_placed      = false;
 bool     g_position_opened_today  = false;
 bool     g_day_closed_executed    = false;
+bool     g_breakout_skipped_today = false;
+datetime g_last_visual_update     = 0;
+datetime g_last_spread_log        = 0;
+string   g_last_dashboard_text    = "";
 
 // Range Values for Current Day
 double   g_range_high             = 0.0;
 double   g_range_low              = 0.0;
 double   g_range_size             = 0.0;
+double   g_range_percent          = 0.0;
 double   g_calculated_lot         = 0.0;
 
 // Object Name Prefix for Chart Visuals
@@ -127,18 +139,18 @@ datetime ConstructDateTime(datetime base_time, int hour, int minute)
 }
 
 //+------------------------------------------------------------------+
-//| Calculate Start, End, and Close Datetimes for Today              |
+//| Helper: Compute Session Window Anchored to a Base Date           |
 //+------------------------------------------------------------------+
-void GetScheduleTimes(datetime current_time, datetime &start_dt, datetime &end_dt, datetime &close_dt)
+void ComputeSessionWindow(datetime anchor_time, datetime &start_dt, datetime &end_dt, datetime &close_dt)
 {
-   start_dt = ConstructDateTime(current_time, InpRangeStartHour, InpRangeStartMin);
-   end_dt   = ConstructDateTime(current_time, InpRangeEndHour, InpRangeEndMin);
-   close_dt = ConstructDateTime(current_time, InpCloseAllHour, InpCloseAllMin);
+   start_dt = ConstructDateTime(anchor_time, InpRangeStartHour, InpRangeStartMin);
+   end_dt   = ConstructDateTime(anchor_time, InpRangeEndHour, InpRangeEndMin);
+   close_dt = ConstructDateTime(anchor_time, InpCloseAllHour, InpCloseAllMin);
 
    // Handle overnight range window (e.g. 22:00 to 02:00)
    if (end_dt <= start_dt)
    {
-      if (current_time < end_dt)
+      if (anchor_time < end_dt)
          start_dt -= 86400; // Range started yesterday
       else
          end_dt += 86400;   // Range ends tomorrow
@@ -152,9 +164,31 @@ void GetScheduleTimes(datetime current_time, datetime &start_dt, datetime &end_d
 }
 
 //+------------------------------------------------------------------+
+//| Calculate Active Start, End, and Close Datetimes                 |
+//+------------------------------------------------------------------+
+void GetScheduleTimes(datetime current_time, datetime &start_dt, datetime &end_dt, datetime &close_dt)
+{
+   ComputeSessionWindow(current_time, start_dt, end_dt, close_dt);
+
+   // If before today's range start, check if yesterday's overnight session is still active
+   if (current_time < start_dt)
+   {
+      datetime prev_start, prev_end, prev_close;
+      ComputeSessionWindow(current_time - 86400, prev_start, prev_end, prev_close);
+
+      if (current_time < prev_close || (g_session_start == prev_start && !g_day_closed_executed))
+      {
+         start_dt = prev_start;
+         end_dt   = prev_end;
+         close_dt = prev_close;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Calculate Daily Range High and Low over [start_dt, end_dt)       |
 //+------------------------------------------------------------------+
-bool CalculateRange(datetime start_dt, datetime end_dt, double &high, double &low)
+bool CalculateRange(datetime start_dt, datetime end_dt, double &high, double &low, bool log_errors = true)
 {
    MqlRates rates[];
    ArraySetAsSeries(rates, false);
@@ -167,8 +201,9 @@ bool CalculateRange(datetime start_dt, datetime end_dt, double &high, double &lo
       copied = CopyRates(_Symbol, _Period, start_dt, end_dt, rates);
       if (copied <= 0)
       {
-         PrintFormat("Range Breakout: Failed to fetch rates between %s and %s. Error: %d",
-                     TimeToString(start_dt), TimeToString(end_dt), GetLastError());
+         if (log_errors)
+            PrintFormat("Range Breakout: Failed to fetch rates between %s and %s. Error: %d",
+                        TimeToString(start_dt), TimeToString(end_dt), GetLastError());
          return false;
       }
    }
@@ -190,8 +225,9 @@ bool CalculateRange(datetime start_dt, datetime end_dt, double &high, double &lo
 
    if (valid_bars == 0 || max_high <= 0 || min_low >= DBL_MAX || max_high <= min_low)
    {
-      PrintFormat("Range Breakout: Insufficient or invalid bars in window [%s - %s]. High: %f, Low: %f",
-                  TimeToString(start_dt), TimeToString(end_dt), max_high, min_low);
+      if (log_errors)
+         PrintFormat("Range Breakout: Insufficient or invalid bars in window [%s - %s]. High: %f, Low: %f",
+                     TimeToString(start_dt), TimeToString(end_dt), max_high, min_low);
       return false;
    }
 
@@ -201,31 +237,67 @@ bool CalculateRange(datetime start_dt, datetime end_dt, double &high, double &lo
 }
 
 //+------------------------------------------------------------------+
-//| Helper: Get Effective Monetary Risk for Trade Sizing             |
+//| Helper: Get Effective Monetary Risk for Dynamic Position Sizing  |
 //+------------------------------------------------------------------+
 double GetEffectiveRiskMoney()
 {
-   if (InpRiskMode == RISK_FIXED_AMOUNT)
-   {
-      return InpRiskAmount;
-   }
-   else if (InpRiskMode == RISK_PERCENT_BALANCE)
+   if (InpLotSizeMode == LOT_SIZE_PERCENT_BALANCE)
    {
       double balance = AccountInfoDouble(ACCOUNT_BALANCE);
       return balance * (InpRiskPercent / 100.0);
    }
-   else if (InpRiskMode == RISK_PERCENT_EQUITY)
+   else if (InpLotSizeMode == LOT_SIZE_PERCENT_EQUITY)
    {
       double equity = AccountInfoDouble(ACCOUNT_EQUITY);
       return equity * (InpRiskPercent / 100.0);
    }
-   return InpRiskAmount;
+   else if (InpLotSizeMode == LOT_SIZE_FIXED_RISK_AMOUNT)
+   {
+      return InpRiskAmount;
+   }
+   return 0.0;
+}
+
+//+------------------------------------------------------------------+
+//| Helper: Normalize Lot Size to Broker Volume Constraints          |
+//+------------------------------------------------------------------+
+double NormalizeLots(double raw_lots)
+{
+   double min_lot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double max_lot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double step_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if (step_lot <= 0.0) step_lot = 0.01;
+
+   // Quantize down with MathFloor (+epsilon for float precision) to avoid exceeding risk limit
+   double lots = MathFloor((raw_lots / step_lot) + 1e-9) * step_lot;
+
+   // Determine decimal digits of volume step
+   int lot_digits = 0;
+   double s = step_lot;
+   while (s < 1.0 && lot_digits < 8)
+   {
+      s *= 10.0;
+      lot_digits++;
+   }
+   lots = NormalizeDouble(lots, lot_digits);
+
+   // Clamp within broker limits
+   if (lots < min_lot)
+   {
+      if (InpLotSizeMode != LOT_SIZE_FIXED)
+         PrintFormat("Range Breakout Warning: Calculated lot (%.4f) is below broker min (%.2f); clamping to %.2f exceeds target risk.",
+                     raw_lots, min_lot, min_lot);
+      lots = min_lot;
+   }
+   if (lots > max_lot) lots = max_lot;
+
+   return lots;
 }
 
 //+------------------------------------------------------------------+
 //| Dynamic Lot Size Calculation based on Fixed or Percent Risk      |
 //+------------------------------------------------------------------+
-double CalculateLotSize(ENUM_ORDER_TYPE order_type, double entry_price, double sl_price)
+double CalculateRiskLotSize(ENUM_ORDER_TYPE order_type, double entry_price, double sl_price)
 {
    double risk_money = GetEffectiveRiskMoney();
    if (risk_money <= 0.0)
@@ -235,13 +307,14 @@ double CalculateLotSize(ENUM_ORDER_TYPE order_type, double entry_price, double s
    if (sl_distance <= 0.0)
       return 0.0;
 
-   double raw_lots = 0.0;
+   double raw_lots     = 0.0;
+   double loss_1_lot   = 0.0;
    double profit_1_lot = 0.0;
 
    // 1. Primary Method: MT5 native OrderCalcProfit (takes currency conversions & specs into account)
    if (OrderCalcProfit(order_type, _Symbol, 1.0, entry_price, sl_price, profit_1_lot) && profit_1_lot < 0.0)
    {
-      double loss_1_lot = MathAbs(profit_1_lot);
+      loss_1_lot = MathAbs(profit_1_lot);
       if (loss_1_lot > 0.0)
          raw_lots = risk_money / loss_1_lot;
    }
@@ -256,7 +329,7 @@ double CalculateLotSize(ENUM_ORDER_TYPE order_type, double entry_price, double s
       if (tick_size > 0.0 && tick_value > 0.0)
       {
          double ticks = sl_distance / tick_size;
-         double loss_1_lot = ticks * tick_value;
+         loss_1_lot = ticks * tick_value;
          if (loss_1_lot > 0.0)
             raw_lots = risk_money / loss_1_lot;
       }
@@ -268,37 +341,35 @@ double CalculateLotSize(ENUM_ORDER_TYPE order_type, double entry_price, double s
       return 0.0;
    }
 
-   // Symbol volume constraints
-   double min_lot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double max_lot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
-   double step_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   if (step_lot <= 0.0) step_lot = 0.01;
-
-   // Quantize down with MathFloor to ensure risk does not exceed InpRiskAmount
-   double lots = MathFloor(raw_lots / step_lot) * step_lot;
-
-   // Determine decimal digits of volume step
-   int lot_digits = 0;
-   double s = step_lot;
-   while (s < 1.0 && lot_digits < 8)
+   double min_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   if (InpSkipIfExceedsRisk && min_lot > 0.0 && raw_lots < min_lot)
    {
-      s *= 10.0;
-      lot_digits++;
+      PrintFormat("Range Breakout: SL loss at min lot (%.2f) = %.2f exceeds max risk (%.2f). Skipping today's trade.",
+                  min_lot, min_lot * loss_1_lot, risk_money);
+      return 0.0;
    }
-   lots = NormalizeDouble(lots, lot_digits);
 
-   // Clamp within broker limits
-   if (lots < min_lot) lots = min_lot;
-   if (lots > max_lot) lots = max_lot;
+   return NormalizeLots(raw_lots);
+}
 
-   return lots;
+//+------------------------------------------------------------------+
+//| Master Function: Get Lot Size according to Selected Mode         |
+//+------------------------------------------------------------------+
+double GetLotSize(ENUM_ORDER_TYPE order_type, double entry_price, double sl_price)
+{
+   if (InpLotSizeMode == LOT_SIZE_FIXED)
+   {
+      return NormalizeLots(InpFixedLot);
+   }
+   return CalculateRiskLotSize(order_type, entry_price, sl_price);
 }
 
 //+------------------------------------------------------------------+
 //| Delete All Remaining Pending Orders with EA Magic Number         |
 //+------------------------------------------------------------------+
-void DeleteAllPendingOrders()
+bool DeleteAllPendingOrders()
 {
+   bool all_deleted = true;
    for (int i = OrdersTotal() - 1; i >= 0; i--)
    {
       if (orderInfo.SelectByIndex(i))
@@ -312,19 +383,22 @@ void DeleteAllPendingOrders()
             }
             else
             {
+               all_deleted = false;
                PrintFormat("Range Breakout: Failed to delete pending order #%I64u. Error: %u",
                            ticket, trade.ResultRetcode());
             }
          }
       }
    }
+   return all_deleted;
 }
 
 //+------------------------------------------------------------------+
 //| Close All Open Positions with EA Magic Number                    |
 //+------------------------------------------------------------------+
-void CloseAllPositions()
+bool CloseAllPositions()
 {
+   bool all_closed = true;
    for (int i = PositionsTotal() - 1; i >= 0; i--)
    {
       if (positionInfo.SelectByIndex(i))
@@ -338,9 +412,47 @@ void CloseAllPositions()
             }
             else
             {
+               all_closed = false;
                PrintFormat("Range Breakout: Failed to close position #%I64u. Error: %u",
                            ticket, trade.ResultRetcode());
             }
+         }
+      }
+   }
+   return all_closed;
+}
+
+//+------------------------------------------------------------------+
+//| Helper: Scan Current EA Positions and Pending Orders             |
+//+------------------------------------------------------------------+
+void ScanEAExposure(int &pos_count, bool &has_buy_order, bool &has_sell_order, int &pending_count)
+{
+   pos_count      = 0;
+   has_buy_order  = false;
+   has_sell_order = false;
+   pending_count  = 0;
+
+   for (int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if (positionInfo.SelectByIndex(i))
+      {
+         if (positionInfo.Symbol() == _Symbol && positionInfo.Magic() == InpMagicNumber)
+            pos_count++;
+      }
+   }
+
+   for (int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      if (orderInfo.SelectByIndex(i))
+      {
+         if (orderInfo.Symbol() == _Symbol && orderInfo.Magic() == InpMagicNumber)
+         {
+            pending_count++;
+            ENUM_ORDER_TYPE otype = orderInfo.OrderType();
+            if (otype == ORDER_TYPE_BUY_STOP || otype == ORDER_TYPE_BUY_LIMIT || otype == ORDER_TYPE_BUY_STOP_LIMIT)
+               has_buy_order = true;
+            else if (otype == ORDER_TYPE_SELL_STOP || otype == ORDER_TYPE_SELL_LIMIT || otype == ORDER_TYPE_SELL_STOP_LIMIT)
+               has_sell_order = true;
          }
       }
    }
@@ -376,12 +488,16 @@ void DrawRangeVisuals(datetime start_dt, datetime end_dt, datetime close_dt, dou
    ObjectSetInteger(0, box_name, OBJPROP_SELECTABLE, false);
 
    // 2. High Line (Buy Stop breakout level extended to Close All time)
+   double buf_dist   = InpBreakoutBufferPts * _Point;
+   double buy_level  = NormalizePrice(high + buf_dist);
+   double sell_level = NormalizePrice(low - buf_dist);
+
    if (ObjectFind(0, high_name) < 0)
-      ObjectCreate(0, high_name, OBJ_TREND, 0, start_dt, high, close_dt, high);
+      ObjectCreate(0, high_name, OBJ_TREND, 0, start_dt, buy_level, close_dt, buy_level);
    else
    {
-      ObjectMove(0, high_name, 0, start_dt, high);
-      ObjectMove(0, high_name, 1, close_dt, high);
+      ObjectMove(0, high_name, 0, start_dt, buy_level);
+      ObjectMove(0, high_name, 1, close_dt, buy_level);
    }
    ObjectSetInteger(0, high_name, OBJPROP_COLOR, InpBuyColor);
    ObjectSetInteger(0, high_name, OBJPROP_STYLE, STYLE_SOLID);
@@ -391,11 +507,11 @@ void DrawRangeVisuals(datetime start_dt, datetime end_dt, datetime close_dt, dou
 
    // 3. Low Line (Sell Stop breakout level extended to Close All time)
    if (ObjectFind(0, low_name) < 0)
-      ObjectCreate(0, low_name, OBJ_TREND, 0, start_dt, low, close_dt, low);
+      ObjectCreate(0, low_name, OBJ_TREND, 0, start_dt, sell_level, close_dt, sell_level);
    else
    {
-      ObjectMove(0, low_name, 0, start_dt, low);
-      ObjectMove(0, low_name, 1, close_dt, low);
+      ObjectMove(0, low_name, 0, start_dt, sell_level);
+      ObjectMove(0, low_name, 1, close_dt, sell_level);
    }
    ObjectSetInteger(0, low_name, OBJPROP_COLOR, InpSellColor);
    ObjectSetInteger(0, low_name, OBJPROP_STYLE, STYLE_SOLID);
@@ -405,22 +521,23 @@ void DrawRangeVisuals(datetime start_dt, datetime end_dt, datetime close_dt, dou
 
    // 4. Text Labels
    double points = (high - low) / _Point;
-   string text_h = StringFormat(" Range High: %.*f (Buy Breakout)", _Digits, high);
-   string text_l = StringFormat(" Range Low: %.*f (Sell Breakout) | Size: %.1f pts", _Digits, low, points);
+   double pct = (low > 0.0) ? ((high - low) / low * 100.0) : 0.0;
+   string text_h = StringFormat(" Range High: %.*f | Buy Level: %.*f", _Digits, high, _Digits, buy_level);
+   string text_l = StringFormat(" Range Low: %.*f | Sell Level: %.*f | Size: %.1f pts (%.2f%%)", _Digits, low, _Digits, sell_level, points, pct);
 
    if (ObjectFind(0, lbl_high) < 0)
-      ObjectCreate(0, lbl_high, OBJ_TEXT, 0, end_dt, high);
+      ObjectCreate(0, lbl_high, OBJ_TEXT, 0, end_dt, buy_level);
    else
-      ObjectMove(0, lbl_high, 0, end_dt, high);
+      ObjectMove(0, lbl_high, 0, end_dt, buy_level);
    ObjectSetString(0, lbl_high, OBJPROP_TEXT, text_h);
    ObjectSetInteger(0, lbl_high, OBJPROP_COLOR, InpBuyColor);
    ObjectSetInteger(0, lbl_high, OBJPROP_FONTSIZE, 9);
    ObjectSetInteger(0, lbl_high, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
 
    if (ObjectFind(0, lbl_low) < 0)
-      ObjectCreate(0, lbl_low, OBJ_TEXT, 0, end_dt, low);
+      ObjectCreate(0, lbl_low, OBJ_TEXT, 0, end_dt, sell_level);
    else
-      ObjectMove(0, lbl_low, 0, end_dt, low);
+      ObjectMove(0, lbl_low, 0, end_dt, sell_level);
    ObjectSetString(0, lbl_low, OBJPROP_TEXT, text_l);
    ObjectSetInteger(0, lbl_low, OBJPROP_COLOR, InpSellColor);
    ObjectSetInteger(0, lbl_low, OBJPROP_FONTSIZE, 9);
@@ -449,6 +566,8 @@ void UpdateDashboard(datetime now, datetime start_dt, datetime end_dt, datetime 
    string status_str = "Waiting for Range Start";
    if (now >= close_dt || g_day_closed_executed)
       status_str = "Day Closed (Done until tomorrow)";
+   else if (g_breakout_skipped_today)
+      status_str = "Breakout Skipped (Range / Risk Filter)";
    else if (g_position_opened_today)
       status_str = "Position Active (Trade In Progress)";
    else if (g_orders_placed_today)
@@ -458,37 +577,22 @@ void UpdateDashboard(datetime now, datetime start_dt, datetime end_dt, datetime 
    else if (now >= start_dt)
       status_str = "Range Window Forming...";
 
-   int open_pos_count = 0;
-   for (int i = 0; i < PositionsTotal(); i++)
-   {
-      if (positionInfo.SelectByIndex(i))
-      {
-         if (positionInfo.Symbol() == _Symbol && positionInfo.Magic() == InpMagicNumber)
-            open_pos_count++;
-      }
-   }
-
-   int pending_order_count = 0;
-   for (int i = 0; i < OrdersTotal(); i++)
-   {
-      if (orderInfo.SelectByIndex(i))
-      {
-         if (orderInfo.Symbol() == _Symbol && orderInfo.Magic() == InpMagicNumber)
-            pending_order_count++;
-      }
-   }
+   int open_pos_count = 0, pending_order_count = 0;
+   bool has_buy = false, has_sell = false;
+   ScanEAExposure(open_pos_count, has_buy, has_sell, pending_order_count);
 
    string tp_str = InpWithoutTP ? "None (Open Runner)" : StringFormat("%.2fx Range (%.1f pts)", InpTPRangeFactor, (g_range_size * InpTPRangeFactor) / _Point);
    string sl_str = StringFormat("%.2fx Range (%.1f pts)", InpSLRangeFactor, (g_range_size * InpSLRangeFactor) / _Point);
 
-   string risk_str = "";
-   double effective_risk = GetEffectiveRiskMoney();
-   if (InpRiskMode == RISK_FIXED_AMOUNT)
-      risk_str = StringFormat("Fixed $%.2f", InpRiskAmount);
-   else if (InpRiskMode == RISK_PERCENT_BALANCE)
-      risk_str = StringFormat("%.2f%% of Bal ($%.2f)", InpRiskPercent, effective_risk);
-   else
-      risk_str = StringFormat("%.2f%% of Eq ($%.2f)", InpRiskPercent, effective_risk);
+   string lot_mode_str = "";
+   if (InpLotSizeMode == LOT_SIZE_FIXED)
+      lot_mode_str = StringFormat("Fixed (%.2f lots)", InpFixedLot);
+   else if (InpLotSizeMode == LOT_SIZE_PERCENT_BALANCE)
+      lot_mode_str = StringFormat("Balance %.2f%%%s", InpRiskPercent, (g_calculated_lot > 0.0) ? StringFormat(" (%.2f lots)", g_calculated_lot) : "");
+   else if (InpLotSizeMode == LOT_SIZE_PERCENT_EQUITY)
+      lot_mode_str = StringFormat("Equity %.2f%%%s", InpRiskPercent, (g_calculated_lot > 0.0) ? StringFormat(" (%.2f lots)", g_calculated_lot) : "");
+   else if (InpLotSizeMode == LOT_SIZE_FIXED_RISK_AMOUNT)
+      lot_mode_str = StringFormat("Fixed Risk $%.2f%s", InpRiskAmount, (g_calculated_lot > 0.0) ? StringFormat(" (%.2f lots)", g_calculated_lot) : "");
 
    string text = "";
    text += "========================================================\n";
@@ -503,25 +607,35 @@ void UpdateDashboard(datetime now, datetime start_dt, datetime end_dt, datetime 
    {
       text += StringFormat("  Range High:       %.*f\n", _Digits, g_range_high);
       text += StringFormat("  Range Low:        %.*f\n", _Digits, g_range_low);
-      text += StringFormat("  Range Size:       %.1f points (%.*f)\n", g_range_size / _Point, _Digits, g_range_size);
+      text += StringFormat("  Range Size:       %.1f points (%.*f) [%.2f%%]\n", g_range_size / _Point, _Digits, g_range_size, g_range_percent);
       text += StringFormat("  Stop Loss:        %s\n", sl_str);
       text += StringFormat("  Take Profit:      %s\n", tp_str);
-      text += StringFormat("  Risk Settings:    %s  |  Calculated Lot: %.2f\n", risk_str, g_calculated_lot);
+      text += StringFormat("  Position Size:    %s\n", lot_mode_str);
    }
    else
    {
       text += "  Range Info:       [Awaiting Range End Time]\n";
-      text += StringFormat("  Risk Settings:    %s\n", risk_str);
+      text += StringFormat("  Position Size:    %s\n", lot_mode_str);
    }
    text += "--------------------------------------------------------\n";
    text += StringFormat("  Execution Mode:   %s\n", InpEnableOCO ? "OCO (1 Side Only)" : "Both Sides Allowed (No Cancel)");
    text += StringFormat("  Open Positions:   %d  |  Pending Orders: %d\n", open_pos_count, pending_order_count);
+   string traded_str = "No";
+   if (g_breakout_skipped_today)
+      traded_str = "Skipped (Filtered)";
+   else if (g_orders_placed_today)
+      traded_str = InpEnableOCO ? "Yes (1 Trade / Day)" : "Yes (Both Sides Active)";
+
    text += StringFormat("  Traded Today:     %s  |  Day Finished: %s\n",
-                        g_orders_placed_today ? (InpEnableOCO ? "Yes (1 Trade / Day)" : "Yes (Both Sides Active)") : "No",
+                        traded_str,
                         g_day_closed_executed ? "Yes" : "No");
    text += "========================================================";
 
-   Comment(text);
+   if (text != g_last_dashboard_text)
+   {
+      g_last_dashboard_text = text;
+      Comment(text);
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -529,13 +643,37 @@ void UpdateDashboard(datetime now, datetime start_dt, datetime end_dt, datetime 
 //+------------------------------------------------------------------+
 void ProcessRangeEndEntry(datetime start_dt, datetime end_dt, datetime close_dt)
 {
+   // Safety guard: never place duplicate orders if exposure already exists
+   int pos_count = 0, pending_count = 0;
+   bool has_buy_order = false, has_sell_order = false;
+   ScanEAExposure(pos_count, has_buy_order, has_sell_order, pending_count);
+   if (pos_count > 0)
+   {
+      g_position_opened_today = true;
+      g_orders_placed_today   = true;
+      if (InpEnableOCO && pending_count > 0)
+         DeleteAllPendingOrders();
+      return;
+   }
+   if (has_buy_order)  g_buy_order_placed  = true;
+   if (has_sell_order) g_sell_order_placed = true;
+   if (g_buy_order_placed && g_sell_order_placed)
+   {
+      g_orders_placed_today = true;
+      return;
+   }
+
    // Check entry tolerance limit
    if (InpEntryToleranceMin > 0)
    {
       datetime max_entry_time = end_dt + (InpEntryToleranceMin * 60);
       if (TimeCurrent() > max_entry_time)
       {
-         PrintFormat("Range Breakout: Range End was more than %d minutes ago. Skipping today's entry.", InpEntryToleranceMin);
+         if (!g_buy_order_placed && !g_sell_order_placed)
+         {
+            PrintFormat("Range Breakout: Range End was more than %d minutes ago. Skipping today's entry.", InpEntryToleranceMin);
+            g_breakout_skipped_today = true;
+         }
          g_orders_placed_today = true;
          return;
       }
@@ -552,23 +690,41 @@ void ProcessRangeEndEntry(datetime start_dt, datetime end_dt, datetime close_dt)
    double current_spread = (tick.ask - tick.bid) / _Point;
    if (InpMaxSpreadPoints > 0.0 && current_spread > InpMaxSpreadPoints)
    {
-      PrintFormat("Range Breakout: Spread too high (%.1f points > max %.1f). Skipping entry.",
-                  current_spread, InpMaxSpreadPoints);
+      if (TimeCurrent() - g_last_spread_log >= 10)
+      {
+         g_last_spread_log = TimeCurrent();
+         PrintFormat("Range Breakout: Spread too high (%.1f points > max %.1f). Waiting...",
+                     current_spread, InpMaxSpreadPoints);
+      }
       return;
    }
 
-   // Calculate today's range
-   if (!CalculateRange(start_dt, end_dt, g_range_high, g_range_low))
+   // Calculate today's range (if not already computed in this session)
+   if (!g_range_calculated)
    {
-      Print("Range Breakout: Range calculation failed. Entry aborted.");
-      return;
+      if (!CalculateRange(start_dt, end_dt, g_range_high, g_range_low))
+      {
+         Print("Range Breakout: Range calculation failed. Entry aborted.");
+         return;
+      }
+
+      g_range_size = g_range_high - g_range_low;
+      g_range_percent = (g_range_low > 0.0) ? ((g_range_size / g_range_low) * 100.0) : 0.0;
+      g_range_calculated = true;
+
+      // Draw chart visuals
+      DrawRangeVisuals(start_dt, end_dt, close_dt, g_range_high, g_range_low);
    }
 
-   g_range_size = g_range_high - g_range_low;
-   g_range_calculated = true;
-
-   // Draw chart visuals
-   DrawRangeVisuals(start_dt, end_dt, close_dt, g_range_high, g_range_low);
+   // Fixed Lot mode: skip today's trade if range percentage exceeds allowed maximum
+   if (InpLotSizeMode == LOT_SIZE_FIXED && InpMaxRangePercent > 0.0 && g_range_percent > InpMaxRangePercent)
+   {
+      PrintFormat("Range Breakout: Range size (%.2f%%) exceeds Max Range (%.2f%%) in Fixed Lot mode. Skipping today's trade.",
+                  g_range_percent, InpMaxRangePercent);
+      g_breakout_skipped_today = true;
+      g_orders_placed_today    = true;
+      return;
+   }
 
    // Dynamic SL and TP distances based on range size
    double sl_dist = g_range_size * InpSLRangeFactor;
@@ -578,148 +734,89 @@ void ProcessRangeEndEntry(datetime start_dt, datetime end_dt, datetime close_dt)
    int stop_level = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
    double min_stop_dist = stop_level * _Point;
 
-   //-----------------------------------------------------------------
-   // RULE 2: Breakout detection vs Pending Orders
-   //-----------------------------------------------------------------
-   // Condition A: Price already broke out above Range High -> Instant Market BUY
-   if (tick.ask >= g_range_high - min_stop_dist)
+   // Validate SL and TP distances against broker stop level
+   if (min_stop_dist > 0.0 && (sl_dist < min_stop_dist || (!InpWithoutTP && tp_dist < min_stop_dist)))
    {
-      double entry_price = tick.ask;
-      double sl_price = NormalizePrice(entry_price - sl_dist);
-      double tp_price = InpWithoutTP ? 0.0 : NormalizePrice(entry_price + tp_dist);
-
-      double lots = CalculateLotSize(ORDER_TYPE_BUY, entry_price, sl_price);
-      if (lots <= 0.0)
-      {
-         Print("Range Breakout: Calculated lot size is 0. Cannot open Market BUY.");
-         return;
-      }
-      g_calculated_lot = lots;
-
-      PrintFormat("Range Breakout: Price (Ask: %.*f) already broken out above Range High (%.*f). Opening Market BUY!",
-                  _Digits, entry_price, _Digits, g_range_high);
-
-      if (trade.Buy(lots, _Symbol, entry_price, sl_price, tp_price, InpTradeComment))
-      {
-         g_orders_placed_today = true;
-         g_position_opened_today = true;
-         PrintFormat("Range Breakout: Market BUY executed. Ticket: #%I64u, Lots: %.2f, SL: %.*f, TP: %.*f",
-                     trade.ResultDeal(), lots, _Digits, sl_price, _Digits, tp_price);
-      }
-      else
-      {
-         PrintFormat("Range Breakout: Market BUY failed. Retcode: %u", trade.ResultRetcode());
-      }
-
-      // If user enabled Both Sides mode, place the opposing Sell Stop at Range Low
-      if (!InpEnableOCO && tick.bid > g_range_low + min_stop_dist)
-      {
-         double sell_entry = g_range_low;
-         double sell_sl    = NormalizePrice(sell_entry + sl_dist);
-         double sell_tp    = InpWithoutTP ? 0.0 : NormalizePrice(sell_entry - tp_dist);
-         double sell_lots  = CalculateLotSize(ORDER_TYPE_SELL, sell_entry, sell_sl);
-         if (sell_lots > 0.0)
-         {
-            if (trade.SellStop(sell_lots, sell_entry, _Symbol, sell_sl, sell_tp, ORDER_TIME_GTC, 0, InpTradeComment))
-            {
-               PrintFormat("Range Breakout (Both Sides Mode): Placed opposing Sell Stop #%I64u @ %.*f | SL: %.*f | TP: %.*f",
-                           trade.ResultOrder(), _Digits, sell_entry, _Digits, sell_sl, _Digits, sell_tp);
-            }
-         }
-      }
+      PrintFormat("Range Breakout: SL (%.1f pts) or TP (%.1f pts) is below broker min stop level (%.1f pts). Skipping today's trade.",
+                  sl_dist / _Point, tp_dist / _Point, min_stop_dist / _Point);
+      g_breakout_skipped_today = true;
+      g_orders_placed_today    = true;
       return;
    }
 
-   // Condition B: Price already broke out below Range Low -> Instant Market SELL
-   if (tick.bid <= g_range_low + min_stop_dist)
-   {
-      double entry_price = tick.bid;
-      double sl_price = NormalizePrice(entry_price + sl_dist);
-      double tp_price = InpWithoutTP ? 0.0 : NormalizePrice(entry_price - tp_dist);
+   // Calculate breakout entry levels (with optional buffer outside range boundaries)
+   double buffer_dist = InpBreakoutBufferPts * _Point;
+   double buy_entry   = NormalizePrice(g_range_high + buffer_dist);
+   double sell_entry  = NormalizePrice(g_range_low - buffer_dist);
 
-      double lots = CalculateLotSize(ORDER_TYPE_SELL, entry_price, sl_price);
-      if (lots <= 0.0)
+   // If price has already reached or broken out beyond the entry level (only check before any order is placed)
+   if (!g_buy_order_placed && !g_sell_order_placed)
+   {
+      if (tick.ask >= buy_entry - min_stop_dist)
       {
-         Print("Range Breakout: Calculated lot size is 0. Cannot open Market SELL.");
+         PrintFormat("Range Breakout: Price (Ask: %.*f) has already reached or is within stop level of Buy Entry (%.*f) at Range End. Skipping today's trade.",
+                     _Digits, tick.ask, _Digits, buy_entry);
+         g_breakout_skipped_today = true;
+         g_orders_placed_today    = true;
          return;
       }
-      g_calculated_lot = lots;
-
-      PrintFormat("Range Breakout: Price (Bid: %.*f) already broken out below Range Low (%.*f). Opening Market SELL!",
-                  _Digits, entry_price, _Digits, g_range_low);
-
-      if (trade.Sell(lots, _Symbol, entry_price, sl_price, tp_price, InpTradeComment))
+      if (tick.bid <= sell_entry + min_stop_dist)
       {
-         g_orders_placed_today = true;
-         g_position_opened_today = true;
-         PrintFormat("Range Breakout: Market SELL executed. Ticket: #%I64u, Lots: %.2f, SL: %.*f, TP: %.*f",
-                     trade.ResultDeal(), lots, _Digits, sl_price, _Digits, tp_price);
+         PrintFormat("Range Breakout: Price (Bid: %.*f) has already reached or is within stop level of Sell Entry (%.*f) at Range End. Skipping today's trade.",
+                     _Digits, tick.bid, _Digits, sell_entry);
+         g_breakout_skipped_today = true;
+         g_orders_placed_today    = true;
+         return;
       }
-      else
-      {
-         PrintFormat("Range Breakout: Market SELL failed. Retcode: %u", trade.ResultRetcode());
-      }
-
-      // If user enabled Both Sides mode, place the opposing Buy Stop at Range High
-      if (!InpEnableOCO && tick.ask < g_range_high - min_stop_dist)
-      {
-         double buy_entry  = g_range_high;
-         double buy_sl     = NormalizePrice(buy_entry - sl_dist);
-         double buy_tp     = InpWithoutTP ? 0.0 : NormalizePrice(buy_entry + tp_dist);
-         double buy_lots   = CalculateLotSize(ORDER_TYPE_BUY, buy_entry, buy_sl);
-         if (buy_lots > 0.0)
-         {
-            if (trade.BuyStop(buy_lots, buy_entry, _Symbol, buy_sl, buy_tp, ORDER_TIME_GTC, 0, InpTradeComment))
-            {
-               PrintFormat("Range Breakout (Both Sides Mode): Placed opposing Buy Stop #%I64u @ %.*f | SL: %.*f | TP: %.*f",
-                           trade.ResultOrder(), _Digits, buy_entry, _Digits, buy_sl, _Digits, buy_tp);
-            }
-         }
-      }
-      return;
    }
 
-   // Condition C: Price is strictly inside range -> Place Buy Stop & Sell Stop (OCO Pair)
-   double buy_entry  = g_range_high;
-   double buy_sl     = NormalizePrice(buy_entry - sl_dist);
+   // Place Pending Orders at buffered levels, while keeping SL anchored to the range boundaries
+   double buy_sl     = NormalizePrice(g_range_high - sl_dist);
    double buy_tp     = InpWithoutTP ? 0.0 : NormalizePrice(buy_entry + tp_dist);
-   double buy_lots   = CalculateLotSize(ORDER_TYPE_BUY, buy_entry, buy_sl);
 
-   double sell_entry = g_range_low;
-   double sell_sl    = NormalizePrice(sell_entry + sl_dist);
+   double sell_sl    = NormalizePrice(g_range_low + sl_dist);
    double sell_tp    = InpWithoutTP ? 0.0 : NormalizePrice(sell_entry - tp_dist);
-   double sell_lots  = CalculateLotSize(ORDER_TYPE_SELL, sell_entry, sell_sl);
 
+   double buy_lots  = GetLotSize(ORDER_TYPE_BUY, buy_entry, buy_sl);
+   double sell_lots = GetLotSize(ORDER_TYPE_SELL, sell_entry, sell_sl);
    if (buy_lots <= 0.0 || sell_lots <= 0.0)
    {
-      Print("Range Breakout: Invalid lot sizes calculated for pending orders. Aborting.");
+      Print("Range Breakout: Lot size is 0 (risk limit or calculation failure). Skipping today's trade.");
+      g_breakout_skipped_today = true;
+      g_orders_placed_today    = true;
       return;
    }
    g_calculated_lot = buy_lots;
 
-   bool buy_ok = trade.BuyStop(buy_lots, buy_entry, _Symbol, buy_sl, buy_tp, ORDER_TIME_GTC, 0, InpTradeComment);
-   if (!buy_ok)
+   if (!g_buy_order_placed)
    {
-      PrintFormat("Range Breakout: Failed to place Buy Stop. Retcode: %u", trade.ResultRetcode());
-   }
-   else
-   {
-      PrintFormat("Range Breakout: Placed Buy Stop #%I64u @ %.*f | SL: %.*f | TP: %.*f | Lots: %.2f",
-                  trade.ResultOrder(), _Digits, buy_entry, _Digits, buy_sl, _Digits, buy_tp, buy_lots);
-   }
-
-   bool sell_ok = trade.SellStop(sell_lots, sell_entry, _Symbol, sell_sl, sell_tp, ORDER_TIME_GTC, 0, InpTradeComment);
-   if (!sell_ok)
-   {
-      PrintFormat("Range Breakout: Failed to place Sell Stop. Retcode: %u", trade.ResultRetcode());
-   }
-   else
-   {
-      PrintFormat("Range Breakout: Placed Sell Stop #%I64u @ %.*f | SL: %.*f | TP: %.*f | Lots: %.2f",
-                  trade.ResultOrder(), _Digits, sell_entry, _Digits, sell_sl, _Digits, sell_tp, sell_lots);
+      if (trade.BuyStop(buy_lots, buy_entry, _Symbol, buy_sl, buy_tp, ORDER_TIME_GTC, 0, InpTradeComment))
+      {
+         g_buy_order_placed = true;
+         PrintFormat("Range Breakout: Placed Buy Stop #%I64u @ Range High %.*f | SL: %.*f | TP: %.*f | Lots: %.2f",
+                     trade.ResultOrder(), _Digits, buy_entry, _Digits, buy_sl, _Digits, buy_tp, buy_lots);
+      }
+      else
+      {
+         PrintFormat("Range Breakout: Failed to place Buy Stop. Retcode: %u", trade.ResultRetcode());
+      }
    }
 
-   if (buy_ok || sell_ok)
+   if (!g_sell_order_placed)
+   {
+      if (trade.SellStop(sell_lots, sell_entry, _Symbol, sell_sl, sell_tp, ORDER_TIME_GTC, 0, InpTradeComment))
+      {
+         g_sell_order_placed = true;
+         PrintFormat("Range Breakout: Placed Sell Stop #%I64u @ Range Low %.*f | SL: %.*f | TP: %.*f | Lots: %.2f",
+                     trade.ResultOrder(), _Digits, sell_entry, _Digits, sell_sl, _Digits, sell_tp, sell_lots);
+      }
+      else
+      {
+         PrintFormat("Range Breakout: Failed to place Sell Stop. Retcode: %u", trade.ResultRetcode());
+      }
+   }
+
+   if (g_buy_order_placed && g_sell_order_placed)
    {
       g_orders_placed_today = true;
    }
@@ -733,24 +830,16 @@ void CheckOCOCondition()
    if (!InpEnableOCO) return;
    if (!g_orders_placed_today || g_day_closed_executed) return;
 
-   // Check if we have an open position from our EA
-   bool position_found = false;
-   for (int i = 0; i < PositionsTotal(); i++)
-   {
-      if (positionInfo.SelectByIndex(i))
-      {
-         if (positionInfo.Symbol() == _Symbol && positionInfo.Magic() == InpMagicNumber)
-         {
-            position_found = true;
-            break;
-         }
-      }
-   }
+   int pos_count = 0, pending_count = 0;
+   bool has_buy = false, has_sell = false;
+   ScanEAExposure(pos_count, has_buy, has_sell, pending_count);
 
-   // If a position exists, delete all remaining pending orders (OCO rule)
-   if (position_found)
-   {
+   if (pos_count > 0)
       g_position_opened_today = true;
+
+   // If a position exists (or opened earlier today), delete any remaining pending orders (OCO rule)
+   if (g_position_opened_today && pending_count > 0)
+   {
       DeleteAllPendingOrders();
    }
 }
@@ -783,16 +872,46 @@ int OnInit()
       return INIT_PARAMETERS_INCORRECT;
    }
 
-   if (InpRiskMode == RISK_FIXED_AMOUNT && InpRiskAmount <= 0.0)
+   if (InpLotSizeMode == LOT_SIZE_FIXED)
    {
-      Print("Init Error: Fixed Risk Amount must be greater than 0.");
-      return INIT_PARAMETERS_INCORRECT;
-   }
+      if (InpFixedLot <= 0.0)
+      {
+         Print("Init Error: Fixed Lot Size must be greater than 0.");
+         return INIT_PARAMETERS_INCORRECT;
+      }
 
-   if ((InpRiskMode == RISK_PERCENT_BALANCE || InpRiskMode == RISK_PERCENT_EQUITY) && InpRiskPercent <= 0.0)
+      if (InpMaxRangePercent < 0.0)
+      {
+         Print("Init Error: Max Range Percentage cannot be negative.");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+
+      double min_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+      double max_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+      if (min_lot > 0.0 && InpFixedLot < min_lot)
+      {
+         PrintFormat("Init Warning: Fixed Lot (%.2f) is below symbol minimum (%.2f). It will be clamped to minimum.", InpFixedLot, min_lot);
+      }
+      if (max_lot > 0.0 && InpFixedLot > max_lot)
+      {
+         PrintFormat("Init Warning: Fixed Lot (%.2f) is above symbol maximum (%.2f). It will be clamped to maximum.", InpFixedLot, max_lot);
+      }
+   }
+   else if (InpLotSizeMode == LOT_SIZE_PERCENT_BALANCE || InpLotSizeMode == LOT_SIZE_PERCENT_EQUITY)
    {
-      Print("Init Error: Risk Percentage must be greater than 0.");
-      return INIT_PARAMETERS_INCORRECT;
+      if (InpRiskPercent <= 0.0)
+      {
+         Print("Init Error: Risk Percentage must be greater than 0.");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+   }
+   else if (InpLotSizeMode == LOT_SIZE_FIXED_RISK_AMOUNT)
+   {
+      if (InpRiskAmount <= 0.0)
+      {
+         Print("Init Error: Fixed Risk Amount must be greater than 0.");
+         return INIT_PARAMETERS_INCORRECT;
+      }
    }
 
    if (InpSLRangeFactor <= 0.0)
@@ -807,13 +926,56 @@ int OnInit()
       return INIT_PARAMETERS_INCORRECT;
    }
 
+   if (InpBreakoutBufferPts < 0.0)
+   {
+      Print("Init Error: Breakout Buffer Points cannot be negative.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+
    // Initialize CTrade Settings
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpDeviationPoints);
    SetProperFillingMode(trade, _Symbol);
 
-   PrintFormat("Range Breakout EA initialized on %s. Magic: %I64u, Risk Mode: %d, SL Factor: %.2f, TP Factor: %.2f, OCO: %s",
-               _Symbol, InpMagicNumber, (int)InpRiskMode, InpSLRangeFactor, InpTPRangeFactor, InpEnableOCO ? "Enabled" : "Disabled (Both Sides Allowed)");
+   // Recover active session state if EA is attached/restarted mid-day
+   datetime now = TimeCurrent();
+   if (now > 0)
+   {
+      datetime start_dt, end_dt, close_dt;
+      GetScheduleTimes(now, start_dt, end_dt, close_dt);
+      g_session_start = start_dt;
+
+      int pos_count = 0, pending_count = 0;
+      bool has_buy = false, has_sell = false;
+      ScanEAExposure(pos_count, has_buy, has_sell, pending_count);
+
+      if (pos_count > 0 || pending_count > 0)
+      {
+         g_buy_order_placed      = has_buy;
+         g_sell_order_placed     = has_sell;
+         g_position_opened_today = (pos_count > 0);
+         g_orders_placed_today   = (pos_count > 0 || (has_buy && has_sell));
+
+         if (now >= end_dt && CalculateRange(start_dt, end_dt, g_range_high, g_range_low, false))
+         {
+            g_range_size       = g_range_high - g_range_low;
+            g_range_percent    = (g_range_low > 0.0) ? ((g_range_size / g_range_low) * 100.0) : 0.0;
+            g_range_calculated = true;
+            DrawRangeVisuals(start_dt, end_dt, close_dt, g_range_high, g_range_low);
+         }
+
+         PrintFormat("Range Breakout: Recovered mid-session state (Positions: %d, Pending: %d).",
+                     pos_count, pending_count);
+      }
+   }
+
+   string mode_str = "Fixed Lot";
+   if (InpLotSizeMode == LOT_SIZE_PERCENT_BALANCE) mode_str = StringFormat("Balance %.2f%%", InpRiskPercent);
+   else if (InpLotSizeMode == LOT_SIZE_PERCENT_EQUITY) mode_str = StringFormat("Equity %.2f%%", InpRiskPercent);
+   else if (InpLotSizeMode == LOT_SIZE_FIXED_RISK_AMOUNT) mode_str = StringFormat("Fixed Risk $%.2f", InpRiskAmount);
+
+   PrintFormat("Range Breakout EA initialized on %s. Magic: %I64u, Pos Size Mode: %s, SL Factor: %.2f, TP Factor: %.2f, OCO: %s",
+               _Symbol, InpMagicNumber, mode_str, InpSLRangeFactor, InpTPRangeFactor, InpEnableOCO ? "Enabled" : "Disabled (Both Sides Allowed)");
 
    return INIT_SUCCEEDED;
 }
@@ -866,41 +1028,45 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
 void OnTick()
 {
    datetime now = TimeCurrent();
-   MqlDateTime dt;
-   TimeToStruct(now, dt);
-   int current_day_id = dt.year * 10000 + dt.mon * 100 + dt.day;
 
-   // 1. Date Rollover: Reset daily state on each new calendar day
-   if (current_day_id != g_last_day_id)
-   {
-      g_last_day_id           = current_day_id;
-      g_range_calculated      = false;
-      g_orders_placed_today   = false;
-      g_position_opened_today = false;
-      g_day_closed_executed   = false;
-      g_range_high            = 0.0;
-      g_range_low             = 0.0;
-      g_range_size            = 0.0;
-      g_calculated_lot        = 0.0;
-   }
-
-   // 2. Schedule Times for Current Day
+   // 1. Schedule Times for Active Session (handles overnight ranges & overnight close times)
    datetime start_dt, end_dt, close_dt;
    GetScheduleTimes(now, start_dt, end_dt, close_dt);
 
-   // 3. Fast Exit: If Close All Time reached for today
+   // 2. Session Rollover: Reset daily state only when a new session begins
+   if (start_dt != g_session_start)
+   {
+      g_session_start          = start_dt;
+      g_range_calculated       = false;
+      g_orders_placed_today    = false;
+      g_buy_order_placed       = false;
+      g_sell_order_placed      = false;
+      g_position_opened_today  = false;
+      g_day_closed_executed    = false;
+      g_breakout_skipped_today = false;
+      g_range_high             = 0.0;
+      g_range_low              = 0.0;
+      g_range_size             = 0.0;
+      g_range_percent          = 0.0;
+      g_calculated_lot         = 0.0;
+      g_last_visual_update     = 0;
+      g_last_spread_log        = 0;
+   }
+
+   // 3. Fast Exit: If Close All Time reached for active session
    if (now >= close_dt)
    {
       if (!g_day_closed_executed)
       {
          PrintFormat("Close All Time reached (%s). Forcefully closing all positions and pending orders.",
                      TimeToString(now));
-         CloseAllPositions();
-         DeleteAllPendingOrders();
-         g_day_closed_executed = true;
+         bool closed_ok  = CloseAllPositions();
+         bool deleted_ok = DeleteAllPendingOrders();
+         if (closed_ok && deleted_ok)
+            g_day_closed_executed = true;
       }
       UpdateDashboard(now, start_dt, end_dt, close_dt);
-      return; // Fast return: No new trades allowed until next day's range
+      return; // Fast return: No new trades allowed until next session's range
    }
 
    // 4. Fast Exit: If current time is prior to range start
@@ -913,17 +1079,22 @@ void OnTick()
    // 5. Forming Window: Range is currently being formed [start_dt, end_dt)
    if (now < end_dt)
    {
-      // Optional: Real-time visual update during range formation
-      if (InpDrawVisuals)
+      // Real-time visual update during range formation (throttled to max 1/sec)
+      if (InpDrawVisuals && now > g_last_visual_update)
       {
+         g_last_visual_update = now;
          double cur_h, cur_l;
-         if (CalculateRange(start_dt, now, cur_h, cur_l))
+         if (CalculateRange(start_dt, now, cur_h, cur_l, false))
          {
-            g_range_high = cur_h;
-            g_range_low  = cur_l;
-            g_range_size = cur_h - cur_l;
-            g_range_calculated = true;
-            DrawRangeVisuals(start_dt, end_dt, close_dt, cur_h, cur_l);
+            if (!g_range_calculated || cur_h != g_range_high || cur_l != g_range_low)
+            {
+               g_range_high = cur_h;
+               g_range_low  = cur_l;
+               g_range_size = cur_h - cur_l;
+               g_range_percent = (cur_l > 0.0) ? ((g_range_size / cur_l) * 100.0) : 0.0;
+               g_range_calculated = true;
+               DrawRangeVisuals(start_dt, end_dt, close_dt, cur_h, cur_l);
+            }
          }
       }
       UpdateDashboard(now, start_dt, end_dt, close_dt);

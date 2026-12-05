@@ -1,6 +1,6 @@
 # Time-Based Daily Range Breakout EA (MetaTrader 5)
 
-An Expert Advisor for **MetaTrader 5** written exclusively in **pure MQL5** (with zero MT4 legacy code). It implements a **Time-Based Daily Range Breakout** strategy with dynamic range-based Stop-Loss (SL) and Take-Profit (TP), automatic monetary risk lot sizing, One-Cancels-Other (OCO) order execution, and end-of-day time exits.
+An Expert Advisor for **MetaTrader 5** written exclusively in **pure MQL5** (with zero MT4 legacy code). It implements a **Time-Based Daily Range Breakout** strategy with dynamic range-based Stop-Loss (SL) and Take-Profit (TP), flexible position sizing (Fixed Lot or Equity/Balance Risk Percentage), One-Cancels-Other (OCO) order execution, and end-of-day time exits.
 
 ---
 
@@ -12,22 +12,22 @@ An Expert Advisor for **MetaTrader 5** written exclusively in **pure MQL5** (wit
    - High-resolution M1 data is utilized to guarantee minute-level precision regardless of which chart timeframe the EA is attached to.
 
 2. **Smart Breakout & Entry Management**
-   - **Inside Range**: Places a **Buy Stop** at the range High and a **Sell Stop** at the range Low right when the Range End Time arrives.
-   - **Already Broken Out**: If the price has already broken beyond the High or Low when Range End Time is reached (or is closer than broker minimum stop levels), it opens an immediate **Market Order** in the direction of the breakout.
+   - **Strict Range Boundary Execution**: Places a **Buy Stop** exactly at the Range High and a **Sell Stop** exactly at the Range Low right when Range End Time arrives.
+   - **No Market Chasing**: If the price has already reached or broken out beyond the Range High or Low at Range End Time, the EA safely skips trading for the day rather than chasing the price with a drifted market entry.
    - **Strict 1 Trade Per Day Rule**: Enforces only one trade direction per calendar day.
 
 3. **One-Cancels-Other (OCO) vs. Both Sides Mode**
    - **OCO Mode (`InpEnableOCO = true`)**: Dual-layer OCO architecture ensures only one breakout side is traded per day. When one side executes, the opposing pending order is instantly cancelled.
    - **Both Sides Mode (`InpEnableOCO = false`)**: Allows both Buy and Sell breakout orders to remain active in the same session. If Buy triggers, Sell Stop remains intact, allowing traders to capture market reversals or two-way daily expansion without deleting orders.
 
-4. **Dynamic Risk-Based Lot Sizing (Cash or % Risk)**
-   - Supports 3 risk modes via `InpRiskMode`:
-     - **Fixed Monetary Risk**: Specify cash risk directly in account deposit currency (e.g. $50).
-     - **Balance Percentage**: Calculate risk dynamically from account balance (e.g. 1.0% or 2.0%).
-     - **Equity Percentage**: Calculate risk dynamically from live account equity.
-   - Lot sizes are dynamically calculated using MT5's native `OrderCalcProfit` (with secondary tick-value fallback) based on the exact stop-loss distance.
+4. **Flexible Position Sizing (Fixed Lot & Equity / Balance % Risk)**
+   - Supports 4 position sizing modes via `InpLotSizeMode`:
+     - **Fixed Lot Size (`LOT_SIZE_FIXED`)**: Explicit volume control via `InpFixedLot` (e.g. 0.10 lots).
+     - **Balance Percentage (`LOT_SIZE_PERCENT_BALANCE`)**: Dynamically sizes trades to risk a specified % of account balance (`InpRiskPercent`) based on the SL distance.
+     - **Equity Percentage (`LOT_SIZE_PERCENT_EQUITY`)**: Dynamically sizes trades to risk a specified % of live account equity (`InpRiskPercent`) based on the SL distance.
+     - **Fixed Monetary Risk (`LOT_SIZE_FIXED_RISK_AMOUNT`)**: Direct cash risk per trade (`InpRiskAmount`).
    - Automatically conforms to broker lot constraints: `SYMBOL_VOLUME_MIN`, `SYMBOL_VOLUME_MAX`, and `SYMBOL_VOLUME_STEP`.
-   - Uses `MathFloor` quantization to guarantee monetary risk does not exceed your specified limit.
+   - Uses `MathFloor` quantization and clamping to ensure exact broker compliance.
 
 5. **Dynamic Range Factors for SL and TP**
    - Does not use static pips. Stop Loss and Take Profit distances adapt dynamically each day to market volatility based on the calculated range size ($High - Low$):
@@ -41,7 +41,7 @@ An Expert Advisor for **MetaTrader 5** written exclusively in **pure MQL5** (wit
 
 7. **Visual Chart Display & HUD Dashboard**
    - Draws a semi-transparent shaded range box covering $[Start, End]$ and extends breakout levels to the Close All Time.
-   - Displays a clean real-time status dashboard directly on the chart with live metrics (Range High/Low/Size, calculated lot size, effective risk, open orders, current phase).
+   - Displays a clean real-time status dashboard directly on the chart with live metrics (Range High/Low/Size, position sizing mode, open orders, current phase).
    - Automatically cleans up all chart objects upon deinitialization (`OnDeinit`).
 
 8. **Runtime Efficient & Broker Adaptive**
@@ -61,9 +61,10 @@ An Expert Advisor for **MetaTrader 5** written exclusively in **pure MQL5** (wit
 | **`InpCloseAllHour`** | `int` | `20` | Close All Hour (0 – 23) |
 | **`InpCloseAllMin`** | `int` | `0` | Close All Minute (0 – 59) |
 | **`InpEntryToleranceMin`** | `int` | `30` | Max minutes past Range End allowed to enter (0 = unlimited until Close All) |
-| **`InpRiskMode`** | `enum` | `RISK_FIXED_AMOUNT` | Risk Mode: Fixed Cash ($), % of Balance, or % of Equity |
-| **`InpRiskAmount`** | `double` | `50.0` | Fixed monetary risk per trade (used when Risk Mode = Fixed) |
-| **`InpRiskPercent`** | `double` | `1.0` | Risk percentage per trade (used when Risk Mode = % of Balance/Equity) |
+| **`InpLotSizeMode`** | `enum` | `LOT_SIZE_FIXED` | Position sizing mode: Fixed Lot, % Balance, % Equity, or Fixed Cash Risk |
+| **`InpFixedLot`** | `double` | `0.10` | Fixed Lot Size (used when Mode = Fixed Lot) |
+| **`InpRiskPercent`** | `double` | `1.0` | Risk percentage per trade (used when Mode = % Balance or % Equity) |
+| **`InpRiskAmount`** | `double` | `50.0` | Fixed monetary cash risk per trade (used when Mode = Fixed Risk) |
 | **`InpSLRangeFactor`** | `double` | `1.0` | Stop Loss Factor (SL distance = `Range Size * Factor`) |
 | **`InpTPRangeFactor`** | `double` | `1.5` | Take Profit Factor (TP distance = `Range Size * Factor`) |
 | **`InpWithoutTP`** | `bool` | `false` | If `true`, trade has no TP and runs open until SL or Close All Time |
@@ -110,12 +111,12 @@ Because all time parameters are integers (`InpRangeStartHour`, `InpRangeEndHour`
 
 ---
 
-## 🛡 Risk Management Example
+## 🛡 Trade Execution Example
 
 Suppose:
-- **Account Currency**: USD
 - **Symbol**: EURUSD
-- **InpRiskAmount**: `$50.00`
+- **InpLotSizeMode**: `LOT_SIZE_FIXED` (or `LOT_SIZE_PERCENT_BALANCE` / `LOT_SIZE_PERCENT_EQUITY`)
+- **InpFixedLot**: `0.10`
 - **Range High**: `1.08500`
 - **Range Low**: `1.08200`
 - **Range Size**: `0.00300` (300 points / 30 pips)
@@ -123,9 +124,7 @@ Suppose:
 - **InpTPRangeFactor**: `1.5` (TP distance = 450 points)
 
 When Range End is reached:
-- **Buy Stop**: Entry = `1.08500`, SL = `1.08200`, TP = `1.08950`
-- Loss per 1.0 lot on 300 points = $300.00
-- Required Lot Size = $\frac{\$50.00}{\$300.00} = 0.1666 \to$ normalized to **0.16 Lots**.
-- If Buy Stop triggers: Loss at SL is strictly capped at $\approx \$48.00 \le \$50.00$.
-- Immediately upon trigger, the Sell Stop at `1.08200` is **cancelled (OCO)**.
+- **Buy Stop**: Entry = `1.08500`, Lots = `0.10` (or dynamically computed % risk), SL = `1.08200`, TP = `1.08950`
+- **Sell Stop**: Entry = `1.08200`, Lots = `0.10` (or dynamically computed % risk), SL = `1.08500`, TP = `1.07750`
+- If Buy Stop triggers: The Sell Stop at `1.08200` is **cancelled (OCO)**.
 - If neither SL nor TP is hit by `InpCloseAllHour:InpCloseAllMin`, the trade is forcefully closed at market.
